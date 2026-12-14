@@ -1,11 +1,11 @@
-"""nadeshiko-hdr v4: DINOv2-B/14 SharedBackboneEns3 + Ambient Ridge Head + Composer v2.4.1 (Display P3 PQ).
+"""nadeshiko-hdr v4: DINOv2-B/14 SharedBackboneEns3 + Ambient Ridge Head + Composer v2.6.0 (Display P3 PQ).
 
 Pure-PyTorch inference (zero HuggingFace / torchvision dependency) loading a single
 self-contained safetensors checkpoint (backbone + 3 ensemble heads + specular head).
 
 Key properties:
 - Predicts LR semantic & specular maps ONCE per image, then reuses them across 1x / 2x / 4x.
-- Composer v2.4.1 uses a DINOv2 CLS+Reg Ridge ambient scene brightness head (Huber-calibrated)
+- Composer v2.6.0 uses a DINOv2 CLS+Reg Ridge ambient scene brightness head (Huber-calibrated)
   plus 2-layer localized point-light boost (1,250-1,350 nits) on dark
   high-contrast point sources while preserving exact Layer-1 alternateHdrHeadroom clamping
   (no darkening of non-core highlights on 400-1000 nit displays).
@@ -32,7 +32,7 @@ import torch.nn.functional as F
 MODEL_FILENAME = "nadeshiko-hdr-v4.safetensors"
 MODEL_SHA256 = "25fc0eb8a204b6c8aa0c583fa77439edc03eacd798dcc7cd11d5860c321e5a71"
 MODEL_VERSION = "v4"
-COMPOSER_VERSION = "v2.4.1"
+COMPOSER_VERSION = "v2.6.0"
 TEMP_K = 0.45
 
 SDR_WHITE_NITS = 203.0
@@ -181,8 +181,10 @@ def _gaussian_blur_2d(x: torch.Tensor, sigma: float) -> torch.Tensor:
 
 def _box_filter(x: torch.Tensor, r: int) -> torch.Tensor:
     k = 2 * r + 1
-    mode = "reflect" if (x.shape[-2] > r and x.shape[-1] > r) else "replicate"
-    return F.avg_pool2d(F.pad(x, (r, r, r, r), mode=mode), kernel_size=k, stride=1)
+    pad_x = "reflect" if x.shape[-1] > r else "replicate"
+    pad_y = "reflect" if x.shape[-2] > r else "replicate"
+    out = F.avg_pool2d(F.pad(x, (r, r, 0, 0), mode=pad_x), kernel_size=(1, k), stride=1)
+    return F.avg_pool2d(F.pad(out, (0, 0, r, r), mode=pad_y), kernel_size=(k, 1), stride=1)
 
 
 def _gray_guided_filter(guide: torch.Tensor, p: torch.Tensor, r: int = 4, eps: float = 0.01) -> torch.Tensor:
@@ -205,28 +207,78 @@ def _morph_dilate(x: torch.Tensor, r: int) -> torch.Tensor:
     return F.max_pool2d(F.pad(x, (r, r, r, r), mode="replicate"), k, stride=1)
 
 
+_GEODESIC_OFFSETS: tuple[tuple[int, int, float], ...] = tuple(
+    (dy, dx, math.hypot(dy, dx))
+    for dy in (-1, 0, 1)
+    for dx in (-1, 0, 1)
+    if (dy, dx) != (0, 0)
+)
+
+
+def _morph_close(x: torch.Tensor, r: int) -> torch.Tensor:
+    return _morph_erode(_morph_dilate(x, r), r)
+
+
+def _morph_open(x: torch.Tensor, r: int) -> torch.Tensor:
+    return _morph_dilate(_morph_erode(x, r), r)
+
+
+def _asf_open_close(x: torch.Tensor, r: int = 2) -> torch.Tensor:
+    """Alternating sequential filter: removes thin bright AND dark strand lines while keeping step edges."""
+    for k in range(1, r + 1):
+        x = _morph_close(_morph_open(x, k), k)
+    return x
+
+
+def _masked_gaussian_blur(x: torch.Tensor, w: torch.Tensor, sigma: float) -> torch.Tensor:
+    return _gaussian_blur_2d(x * w, sigma) / _gaussian_blur_2d(w, sigma).clamp(min=1e-4)
+
+
+def _scharr_mag(t: torch.Tensor) -> torch.Tensor:
+    kx = t.new_tensor([[3.0, 0.0, -3.0], [10.0, 0.0, -10.0], [3.0, 0.0, -3.0]]) / 32.0
+    c = t.shape[1]
+    tp = F.pad(t, (1, 1, 1, 1), mode="replicate")
+    gx = F.conv2d(tp, kx.view(1, 1, 3, 3).repeat(c, 1, 1, 1), groups=c)
+    gy = F.conv2d(tp, kx.t().contiguous().view(1, 1, 3, 3).repeat(c, 1, 1, 1), groups=c)
+    return torch.sqrt((gx * gx + gy * gy).sum(dim=1, keepdim=True) + 1e-12)
+
+
+def _geodesic_propagate(
+    seed: torch.Tensor,
+    cost: torch.Tensor,
+    lab: torch.Tensor,
+    max_dist: float = 260.0,
+    max_iter: int = 300,
+    check_every: int = 8,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """8-neighbor min-plus geodesic distance from seed pixels, carrying nearest-seed lightness."""
+    d = torch.where(seed > 0.5, torch.zeros_like(cost), torch.full_like(cost, max_dist))
+    lab = torch.where(seed > 0.5, lab, torch.zeros_like(lab))
+    h, w = cost.shape[-2:]
+    cp = F.pad(cost, (1, 1, 1, 1), mode="replicate")
+    for it in range(1, max_iter + 1):
+        dp = F.pad(d, (1, 1, 1, 1), value=max_dist)
+        lp = F.pad(lab, (1, 1, 1, 1), value=0.0)
+        best, blab = d, lab
+        for dy, dx, step_len in _GEODESIC_OFFSETS:
+            sl = (slice(None), slice(None), slice(1 + dy, 1 + dy + h), slice(1 + dx, 1 + dx + w))
+            cand = dp[sl] + step_len * 0.5 * (cp[sl] + cost)
+            upd = cand < best - 1e-6
+            best = torch.where(upd, cand, best)
+            blab = torch.where(upd, lp[sl], blab)
+        if it % check_every == 0:
+            done = not bool((best < d - 1e-4).any())
+            d, lab = best, blab
+            if done:
+                break
+        else:
+            d, lab = best, blab
+    return d, lab
+
+
 def _white_top_hat(luma: torch.Tensor, r: int = 4) -> torch.Tensor:
     opened = _morph_dilate(_morph_erode(luma, r), r)
     return (luma - opened).clamp(min=0.0)
-
-
-def _soft_gamut_clip_p3_linear(p3_lin: torch.Tensor) -> torch.Tensor:
-    y = _p3_luma(p3_lin).clamp(min=0.0)
-    min_c = p3_lin.min(dim=1, keepdim=True).values
-    need = (min_c < 0.0) & (y > 1e-6)
-    denom = (y - min_c).clamp(min=1e-6)
-    alpha = torch.where(need, (-min_c / denom).clamp(0.0, 1.0), torch.zeros_like(min_c))
-    return ((1.0 - alpha) * p3_lin + alpha * y).clamp(min=0.0)
-
-
-def _soft_shoulder_nits(p3_nits: torch.Tensor, knee: float = KNEE_NITS, max_nits: float = MAX_NITS) -> torch.Tensor:
-    p3_pos = p3_nits.clamp(min=0.0)
-    peak = p3_pos.max(dim=1, keepdim=True).values
-    over = (peak - knee).clamp(min=0.0)
-    span = max(max_nits - knee, 1.0)
-    compressed_peak = knee + span * (over / (over + span))
-    scale = torch.where(peak > knee, compressed_peak / peak.clamp(min=1e-6), torch.ones_like(peak))
-    return (p3_pos * scale).clamp(min=0.0, max=max_nits)
 
 
 def _apply_v4_hdr_transform(
@@ -238,12 +290,32 @@ def _apply_v4_hdr_transform(
 ) -> torch.Tensor:
     srgb_lin = _srgb_to_linear(srgb)
     p3_base = _linear_transform(srgb_lin, _M_709_TO_P3_NP).clamp(min=0.0)
+    # Shoulder compression decided by pre-expansion peak so expanded highlights stay luminous.
+    base_peak = p3_base.max(dim=1, keepdim=True).values * (gain * SDR_WHITE_NITS)
+    over = (base_peak - knee).clamp(min=0.0)
+    span = max(max_nits - knee, 1.0)
+    comp_peak = knee + span * (over / (over + span))
+    s_tm = torch.where(base_peak > knee, comp_peak / base_peak.clamp(min=1e-6), torch.ones_like(base_peak))
+
     ok = _p3_linear_to_oklab(p3_base)
-    c_mult = (1.0 + sat_delta).clamp(min=0.88, max=1.85)
-    ok_ext = torch.cat([ok[:, 0:1], ok[:, 1:2] * c_mult, ok[:, 2:3] * c_mult], dim=1)
-    p3_in = _soft_gamut_clip_p3_linear(_oklab_to_p3_linear(ok_ext))
-    p3_nits = _soft_shoulder_nits(p3_in * (gain * SDR_WHITE_NITS), knee=knee, max_nits=max_nits)
-    return _nits_to_pq(p3_nits)
+    l_ch, a_ch, b_ch = ok[:, 0:1], ok[:, 1:2], ok[:, 2:3]
+    target_m = (1.0 + sat_delta).clamp(min=1.0, max=1.15)
+    # Fixed 7-step Oklab bisection keeps hue exact and is strictly strip-safe.
+    lo = torch.ones_like(target_m)
+    hi = target_m
+    for _ in range(7):
+        mid = 0.5 * (lo + hi)
+        cand = _oklab_to_p3_linear(torch.cat([l_ch, a_ch * mid, b_ch * mid], dim=1))
+        in_gamut = cand.min(dim=1, keepdim=True).values >= 0.0
+        lo = torch.where(in_gamut, mid, lo)
+        hi = torch.where(in_gamut, hi, mid)
+    m_eff = 1.0 + (lo - 1.0) * 0.85
+    p3_in = _oklab_to_p3_linear(torch.cat([l_ch, a_ch * m_eff, b_ch * m_eff], dim=1)).clamp(min=0.0)
+    p3_nits = p3_in * (gain * SDR_WHITE_NITS) * s_tm
+    # Scale-only peak cap preserves hue.
+    out_peak = p3_nits.max(dim=1, keepdim=True).values
+    cap_scale = torch.where(out_peak > max_nits, max_nits / out_peak.clamp(min=1e-6), torch.ones_like(out_peak))
+    return _nits_to_pq((p3_nits * cap_scale).clamp(min=0.0, max=max_nits))
 
 
 def _compute_anime_skin_blush_mask(srgb_lin: torch.Tensor) -> torch.Tensor:
@@ -722,7 +794,7 @@ NadeshikoHdrV3Model = NadeshikoHdrV4Model
 
 
 # ---------------------------------------------------------------------------
-# Composer v2.4.1 (single-LR-inference + HR strip-safe composition)
+# Composer v2.6.0 (single-LR-inference + HR strip-safe composition)
 # ---------------------------------------------------------------------------
 
 
@@ -882,14 +954,50 @@ def _prepare_v240_lr(
         "g_over_scene": round(g_over_scene, 4),
         "alt_h_layer1": None,
     }
-    # Compute global ev_p95 once at LR so multi-strip 4x uses a constant sdr_p3 across strips
-    ev_lr = _compute_ev_map(x_lr, s_base_lr, sp_clean_lr, params, full_h=x_lr.shape[2])
-    ev_p95 = float(torch.quantile(ev_lr.flatten(), 0.95).item())
+    # Composer v2.6.0 Lightness-Anchored Geodesic (LA-Geo) at LR (Layer-1 s_base_lr only; scene stats & Layer 2 frozen):
+    # 8-neighbor min-plus connectivity on ASF-cleaned Oklab edges + nearest-source lightness anchor,
+    # gated by calibrated scene brightness (night => early exit, 0 lift) and face/white/light guards.
+    scene_gate = _sm(0.40, 0.60, b_scene if b_cal is None else float(b_cal))
+    if scene_gate > 1e-6:
+        lr_h, lr_w = x_lr.shape[-2:]
+        sk = (skin_lr > 0.35).float()
+        face_g = torch.maximum(
+            _morph_dilate(_morph_close(sk, 3), 3),
+            _gaussian_blur_2d(_morph_dilate(_morph_close(_morph_open(sk, 2), 10), 2), 1.0),
+        ).clamp(0.0, 1.0)
+        white_g = ((area_white_lr > 0.30) & (c_lr < 0.03)).float()
+        light_raw = ((p_w > 0.25) | (d_spec_lr > 0.20)).float()
+        light_g = _morph_dilate(light_raw, 4)
+        light_soft = _gaussian_blur_2d(light_raw, 1.0)
+        guard_lr = torch.maximum(face_g, white_g)
+
+        c_d = (1.0 - p_k).clamp(0.0, 1.0)
+        src_lr = _smoothstep(0.60, 0.90, c_d) * (1.0 - face_g) * (1.0 - light_g)
+        ok_h = F.interpolate(ok_lr, scale_factor=0.5, mode="bilinear", align_corners=False)
+        okc_h = torch.cat([_asf_open_close(ok_h[:, 0:1], 2), _gaussian_blur_2d(ok_h[:, 1:3], 1.0)], dim=1)
+        cost_h = 1.0 + 150.0 * _smoothstep(0.020, 0.045, _scharr_mag(okc_h))
+        seed_h = (F.interpolate(src_lr, scale_factor=0.5, mode="bilinear", align_corners=False) > 0.5).float()
+        dist_h, lab_h = _geodesic_propagate(seed_h, cost_h, _masked_gaussian_blur(ok_h[:, 0:1], seed_h, 2.0))
+        s_conn = F.interpolate(
+            1.0 - _smoothstep(20.0, 260.0, dist_h), size=(lr_h, lr_w), mode="bilinear", align_corners=False
+        ).clamp(0.0, 1.0)
+        l_src = F.interpolate(
+            _masked_gaussian_blur(lab_h, (dist_h < 260.0).float(), 8.0),
+            size=(lr_h, lr_w),
+            mode="bilinear",
+            align_corners=False,
+        ).clamp(0.45, 1.0)
+        r_luma = ((ok_lr[:, 0:1] - 0.40) / (l_src - 0.40).clamp(min=0.15)).clamp(0.0, 1.0)
+        lift_pd = s_conn * r_luma * scene_gate * (1.0 - guard_lr) * (1.0 - light_soft) * _smoothstep(0.50, 0.60, l_src)
+        p_ge_d = torch.maximum(c_d, lift_pd)
+        p_d_new = (p_ge_d - p_l - p_w).clamp(min=0.0)
+        s_base_lr = (d_stop * p_d_new + l_stop * p_l + w_stop * p_w).clamp(0.0, ev_cap)
+
     return HdrLrContext(
         s_base_lr=s_base_lr,
         sp_clean_lr=sp_clean_lr,
         spark_core_lr=spark_core_lr,
-        ev_p95=ev_p95,
+        ev_p95=0.0,
         params=params,
     )
 
@@ -959,19 +1067,16 @@ def _compose_layer1(
     srgb_sat = ((peak_e - cmin) / (peak_e + 1e-3)).clamp(0.0, 1.0)
 
     log_g = torch.log2(gain.clamp(min=1.0))
-    sat_skin = 0.13 * log_g
-    vivid_w = _smoothstep(0.22, 0.58, srgb_sat) * _smoothstep(0.045, 0.11, c_in) * _smoothstep(0.18, 0.38, l_in)
-    if ev_p95_fixed is None:
-        ev_lr = ev if ev.shape[-2:] == s_base_lr.shape[-2:] else F.interpolate(ev, size=s_base_lr.shape[-2:], mode="area")
-        ev_p95 = float(torch.quantile(ev_lr.flatten(), 0.95).item())
-    else:
-        ev_p95 = ev_p95_fixed
-    sdr_p3 = 0.06 + 0.14 * min(max(ev_p95, 0.0) / 1.5, 1.0)
-    sat_other = (sdr_p3 + 0.30 * log_g) * vivid_w * (1.0 - white_bg)
-    sat_delta = (sat_skin * skin_mask + sat_other * (1.0 - skin_mask)).clamp(0.0, 0.72)
-    sat_delta = _gaussian_blur_2d(sat_delta, sigma=4.0 * scale_h).clamp(0.0, 0.72)
+    # Restrained mid-highlight P3 boost only: sdr_p3 = 0, sat_skin = 0, roll off before 1200 nits,
+    # and apply skin/white masks AFTER blur so chroma never leaks into skin or white backgrounds.
+    lift = _smoothstep(0.25, 1.25, log_g) * (1.0 - _smoothstep(1.8, 2.6, log_g))
+    room = (1.0 - srgb_sat).clamp(0.0, 1.0).sqrt()
+    chroma_ok = _smoothstep(0.045, 0.11, c_in) * _smoothstep(0.18, 0.38, l_in)
+    sat_raw = 0.12 * lift * room * chroma_ok
+    sat_delta = _gaussian_blur_2d(sat_raw, sigma=2.0 * scale_h)
+    sat_delta = (sat_delta * (1.0 - skin_mask) * (1.0 - white_bg)).clamp(0.0, 0.12)
     pq = _apply_v4_hdr_transform(srgb_hr, gain, sat_delta)
-    return ev, pq, ev_p95
+    return ev, pq, 0.0
 
 
 def _apply_layer2_pointwise(
@@ -1106,9 +1211,8 @@ def predict_lr_context(model: NadeshikoHdrV4Model, srgb_u16: np.ndarray, device:
     x_in = _u16_to_tensor(srgb_u16, dev)
     lr_h, lr_w = _target_lr_hw(x_in.shape[2], x_in.shape[3])
     x_lr = F.interpolate(x_in, size=(lr_h, lr_w), mode="bilinear", align_corners=False)
-    use_amp = dev.type == "cuda"
-    with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
-        probs_lr, d_spec_lr, b_amb_t = model(x_lr, temp_k=TEMP_K)
+    # Run LR inference in FP32 on CUDA as well to avoid FP16 drift vs CPU.
+    probs_lr, d_spec_lr, b_amb_t = model(x_lr, temp_k=TEMP_K)
     b_amb_val = float(b_amb_t[0].item())
     b_cal_val = model.calibrate_ambient(b_amb_val)
     return _prepare_v240_lr(x_lr.float(), probs_lr.float(), d_spec_lr.float(), b_amb=b_amb_val, b_cal=b_cal_val)
@@ -1124,6 +1228,8 @@ def compose_pq_u16(
     dev = torch.device(device)
     x_hr = _u16_to_tensor(srgb_u16, dev)
     pq, alt_headroom_max = _compose_full_or_strip(x_hr, ctx)
+    if not bool(torch.isfinite(pq).all()):
+        raise ValueError("Non-finite PQ values produced during HDR composition")
     pq_np = pq[0].permute(1, 2, 0).clamp(0.0, 1.0).cpu().numpy()
     return np.ascontiguousarray(np.round(pq_np * 65535.0).astype(np.uint16)), alt_headroom_max
 
