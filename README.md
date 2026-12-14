@@ -1,13 +1,8 @@
 # nadeshiko-hdr
 
-イラスト向け SDR → HDR 変換モデル（Display P3 / PQ）
+イラスト向け SDR → HDR 変換モデル（Display P3 / PQ、DINOv2-B/14 ベース）
 
 ![preview](preview.png)
-
-## モデル
-
-- `nadeshiko-hdr-v3.safetensors`
-  DINOv2-B/14 ベース
 
 ## 使い方
 
@@ -17,7 +12,7 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-Display P3 / PQ 16-bit PNG
+16-bit PNG
 
 ```bash
 python3 infer.py \
@@ -26,7 +21,7 @@ python3 infer.py \
   --output output_pq.png
 ```
 
-Gain Map 付き AVIF（要 Gain Map 対応 `avifenc`）
+Gain Map 付き AVIF（libavif 1.3 以降の `avifenc` が必要）
 
 ```bash
 python3 infer.py \
@@ -35,5 +30,7 @@ python3 infer.py \
   --output output.avif \
   --avif
 ```
+
+## ライセンス
 
 Apache 2.0（[LICENSE](LICENSE) / [NOTICE](NOTICE)）
