@@ -1,0 +1,5 @@
+Model attribution
+
+nadeshiko-hdr-v3.safetensors includes weights derived from DINOv2 ViT-B/14
+by Meta Platforms, Inc. (https://github.com/facebookresearch/dinov2),
+licensed under the Apache License, Version 2.0.
