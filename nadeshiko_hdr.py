@@ -1,11 +1,11 @@
-"""nadeshiko-hdr v4: DINOv2-B/14 SharedBackboneEns3 + Ambient Ridge Head + Composer v2.4.0 (Display P3 PQ).
+"""nadeshiko-hdr v4: DINOv2-B/14 SharedBackboneEns3 + Ambient Ridge Head + Composer v2.4.1 (Display P3 PQ).
 
 Pure-PyTorch inference (zero HuggingFace / torchvision dependency) loading a single
 self-contained safetensors checkpoint (backbone + 3 ensemble heads + specular head).
 
 Key properties:
 - Predicts LR semantic & specular maps ONCE per image, then reuses them across 1x / 2x / 4x.
-- Composer v2.4.0 uses a DINOv2 CLS+Reg Ridge ambient scene brightness head (Huber-calibrated)
+- Composer v2.4.1 uses a DINOv2 CLS+Reg Ridge ambient scene brightness head (Huber-calibrated)
   plus 2-layer localized point-light boost (1,250-1,350 nits) on dark
   high-contrast point sources while preserving exact Layer-1 alternateHdrHeadroom clamping
   (no darkening of non-core highlights on 400-1000 nit displays).
@@ -32,7 +32,7 @@ import torch.nn.functional as F
 MODEL_FILENAME = "nadeshiko-hdr-v4.safetensors"
 MODEL_SHA256 = "25fc0eb8a204b6c8aa0c583fa77439edc03eacd798dcc7cd11d5860c321e5a71"
 MODEL_VERSION = "v4"
-COMPOSER_VERSION = "v2.4.0"
+COMPOSER_VERSION = "v2.4.1"
 TEMP_K = 0.45
 
 SDR_WHITE_NITS = 203.0
@@ -722,7 +722,7 @@ NadeshikoHdrV3Model = NadeshikoHdrV4Model
 
 
 # ---------------------------------------------------------------------------
-# Composer v2.4.0 (single-LR-inference + HR strip-safe composition)
+# Composer v2.4.1 (single-LR-inference + HR strip-safe composition)
 # ---------------------------------------------------------------------------
 
 
@@ -777,13 +777,32 @@ def _prepare_v240_lr(
     sp_clean_lr = _gaussian_blur_2d(sp_dz * spec_bright_g * spec_loc_g, sigma=0.85)
 
     b_pixel = 0.65 * _sm(0.04, 0.48, p50_lin) + 0.35 * (1.0 - _sm(0.12, 0.55, a_k))
+    w_up = 0.0
+    w_down = 0.0
+    b_cal_clamped: float | None = None
+    if (b_amb is None) != (b_cal is None):
+        raise ValueError("b_amb and b_cal must either both be provided or both be None")
     if b_cal is None:
         b_scene = b_pixel
     else:
+        b_amb_f = float(b_amb)
         b_cal_f = float(b_cal)
-        if not math.isfinite(b_cal_f):
-            raise ValueError(f"Non-finite calibrated ambient value: {b_cal!r}")
-        b_scene = round(max(0.0, min(1.0, b_cal_f)) * 128.0) / 128.0
+        if not math.isfinite(b_amb_f) or not math.isfinite(b_cal_f):
+            raise ValueError(f"Non-finite ambient values: b_amb={b_amb!r}, b_cal={b_cal!r}")
+        b_cal_clamped = max(0.0, min(1.0, b_cal_f))
+        # Asymmetric ambient blend (thresholds coupled to v4 Ridge head scale):
+        # - Upward: rescue occluded bright daytime scenes (dark clothes/shadows outdoors)
+        #   without lifting dark night scenes toward the g_dark (0.32..0.52) dropoff.
+        # - Downward: gently restrain indoor scenes with large white props/walls
+        #   without compressing genuine bright daylight scenes.
+        w_up = round(_sm(0.60, 0.82, b_amb_f) * 256.0) / 256.0
+        w_down = round(_sm(0.70, 0.90, b_pixel) * (1.0 - _sm(0.55, 0.72, b_amb_f)) * 0.50 * 256.0) / 256.0
+        raw_b_scene = (
+            b_pixel
+            + w_up * max(0.0, b_cal_clamped - b_pixel)
+            - w_down * max(0.0, b_pixel - b_cal_clamped)
+        )
+        b_scene = round(max(0.0, min(1.0, raw_b_scene)) * 128.0) / 128.0
     c_score = _sm(0.65, 2.35, c_stops) * (0.45 + 0.55 * _sm(0.25, 0.52, dr_l))
     pw_q995 = float(torch.quantile(p_w.flatten(), 0.995).item())
     sp_q995 = float(torch.quantile(sp_clean_lr.flatten(), 0.995).item())
@@ -846,6 +865,9 @@ def _prepare_v240_lr(
         "c_stops": round(c_stops, 3),
         "b_pixel": round(b_pixel, 4),
         "b_amb": None if b_amb is None else round(float(b_amb), 4),
+        "b_cal": None if b_cal_clamped is None else round(b_cal_clamped, 4),
+        "w_up": round(w_up, 4),
+        "w_down": round(w_down, 4),
         "b_scene": round(b_scene, 4),
         "f_flat": round(f_flat, 3),
         "d_drama": round(d_drama, 3),
