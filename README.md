@@ -1,14 +1,15 @@
 # nadeshiko-hdr
 
-イラスト向けの SDR → HDR（Display P3 / PQ）変換モデルと推論スクリプトです。
+イラスト向けの SDR → HDR（Display P3 / PQ）変換モデルと推論スクリプトです
 
 ![preview](preview.png)
 
 ## モデル
 
-重みは [Releases](https://github.com/EmilyTsum/nadeshiko-hdr/releases) に置いてあります（最新は v3.0.0）。
+重みは [Releases](https://github.com/EmilyTsum/nadeshiko-hdr/releases) に置いてあります（最新 v3.0.0）
 
-- `nadeshiko-hdr-v3.safetensors` — DINOv2-B/14 ベース。必要な重みは全部 1 ファイルに入っているので、追加ダウンロードなしで動きます
+- `nadeshiko-hdr-v3.safetensors`
+  DINOv2-B/14 ベース。必要な重みは 1 ファイルにまとめてあるので追加のダウンロードは不要です
 
 ## 使い方
 
@@ -18,7 +19,7 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-Display P3 / PQ の 16-bit PNG を出す場合：
+Display P3 / PQ の 16-bit PNG を出すとき
 
 ```bash
 python3 infer.py \
@@ -27,7 +28,7 @@ python3 infer.py \
   --output output_pq.png
 ```
 
-Gain Map 付きの AVIF を出したい場合は `--avif` を付けます（Gain Map 対応の `avifenc` が必要）。
+Gain Map 付き AVIF を出すときは `--avif` を付けます（Gain Map 対応の `avifenc` が必要）
 
 ```bash
 python3 infer.py \
@@ -37,4 +38,4 @@ python3 infer.py \
   --avif
 ```
 
-ライセンスは Apache 2.0 です（詳細は [LICENSE](LICENSE) / [NOTICE](NOTICE)）。
+ライセンスは Apache 2.0（[LICENSE](LICENSE) / [NOTICE](NOTICE)）
