@@ -7,7 +7,7 @@
 ## モデル
 
 - `nadeshiko-hdr-v3.safetensors`
-  DINOv2-B/14 ベース、1 ファイル完結
+  DINOv2-B/14 ベース
 
 ## 使い方
 
