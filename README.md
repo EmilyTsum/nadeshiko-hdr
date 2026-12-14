@@ -16,7 +16,7 @@ pip install -r requirements.txt
 
 ```bash
 python3 infer.py \
-  --model ./models/nadeshiko-hdr-v3.safetensors \
+  --model ./models/nadeshiko-hdr-v4.safetensors \
   --input input.png \
   --output output_pq.png
 ```
@@ -25,7 +25,7 @@ Gain Map 付き AVIF（libavif 1.3 以降の `avifenc` が必要）
 
 ```bash
 python3 infer.py \
-  --model ./models/nadeshiko-hdr-v3.safetensors \
+  --model ./models/nadeshiko-hdr-v4.safetensors \
   --input input.png \
   --output output.avif \
   --avif

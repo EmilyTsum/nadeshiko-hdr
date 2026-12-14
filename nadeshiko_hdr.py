@@ -1,11 +1,12 @@
-"""nadeshiko-hdr v3: DINOv2-B/14 SharedBackboneEns3 + Composer v2.3.2 (Display P3 PQ).
+"""nadeshiko-hdr v4: DINOv2-B/14 SharedBackboneEns3 + Ambient Ridge Head + Composer v2.4.0 (Display P3 PQ).
 
 Pure-PyTorch inference (zero HuggingFace / torchvision dependency) loading a single
 self-contained safetensors checkpoint (backbone + 3 ensemble heads + specular head).
 
 Key properties:
 - Predicts LR semantic & specular maps ONCE per image, then reuses them across 1x / 2x / 4x.
-- Composer v2.3.2 applies 2-layer localized point-light boost (1,250-1,350 nits) on dark
+- Composer v2.4.0 uses a DINOv2 CLS+Reg Ridge ambient scene brightness head (Huber-calibrated)
+  plus 2-layer localized point-light boost (1,250-1,350 nits) on dark
   high-contrast point sources while preserving exact Layer-1 alternateHdrHeadroom clamping
   (no darkening of non-core highlights on 400-1000 nit displays).
 - Strip processing for large HR inputs (e.g. 4x 5120x2880) with overlap=112 guarantees
@@ -28,10 +29,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-MODEL_FILENAME = "nadeshiko-hdr-v3.safetensors"
-MODEL_SHA256 = "31775ea989e1df387322f94f01c6b33ece69e9dcbf49c385dc3ef824245a9a05"
-MODEL_VERSION = "v3"
-COMPOSER_VERSION = "v2.3.2"
+MODEL_FILENAME = "nadeshiko-hdr-v4.safetensors"
+MODEL_SHA256 = "25fc0eb8a204b6c8aa0c583fa77439edc03eacd798dcc7cd11d5860c321e5a71"
+MODEL_VERSION = "v4"
+COMPOSER_VERSION = "v2.4.0"
 TEMP_K = 0.45
 
 SDR_WHITE_NITS = 203.0
@@ -627,8 +628,8 @@ class _SparseSpecularHead(nn.Module):
         return F.relu(raw_hr - 0.04) * _smoothstep(0.02, 0.06, th) * _smoothstep(0.10, 0.20, luma)
 
 
-class NadeshikoHdrV3Model(nn.Module):
-    """True 1x DINOv2-B/14 backbone + 3x lightweight heads + 1x specular head."""
+class NadeshikoHdrV4Model(nn.Module):
+    """True 1x DINOv2-B/14 backbone + 3x lightweight heads + specular head + ambient Ridge head."""
 
     def __init__(self, embed_dim: int = 768, feat_dim: int = 256, num_heads_ens: int = 3) -> None:
         super().__init__()
@@ -651,6 +652,9 @@ class NadeshikoHdrV3Model(nn.Module):
             ]
         )
         self.specular = _SparseSpecularHead(sem_dim=feat_dim // 2)
+        self.ambient_head = nn.Linear(embed_dim * 2, 1)
+        self.register_buffer("ambient_cal_slope", torch.ones(1, dtype=torch.float32), persistent=True)
+        self.register_buffer("ambient_cal_intercept", torch.zeros(1, dtype=torch.float32), persistent=True)
         self.register_buffer("mean", torch.tensor(IMAGENET_MEAN, dtype=torch.float32).view(1, 3, 1, 1), persistent=False)
         self.register_buffer("std", torch.tensor(IMAGENET_STD, dtype=torch.float32).view(1, 3, 1, 1), persistent=False)
 
@@ -667,8 +671,17 @@ class NadeshikoHdrV3Model(nn.Module):
         cq = torch.quantile(chroma, q3, dim=1).transpose(0, 1)
         return torch.cat([yq, pq, cq], dim=-1).to(srgb.dtype)
 
+    def calibrate_ambient(self, b_amb: float) -> float:
+        b_val = float(b_amb)
+        if not math.isfinite(b_val):
+            raise ValueError(f"Non-finite ambient prediction: {b_amb!r}")
+        val = float(self.ambient_cal_slope.item()) * b_val + float(self.ambient_cal_intercept.item())
+        if not math.isfinite(val):
+            raise ValueError(f"Non-finite calibrated ambient value: {val!r}")
+        return max(0.0, min(1.0, val))
+
     @torch.inference_mode()
-    def forward(self, x: torch.Tensor, temp_k: float = TEMP_K) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(self, x: torch.Tensor, temp_k: float = TEMP_K) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         _, _, h, w = x.shape
         ht, wt = h // self.patch_size, w // self.patch_size
         x_norm = (x - self.mean) / self.std
@@ -698,11 +711,18 @@ class NadeshikoHdrV3Model(nn.Module):
         assert feat_sum is not None and probs_sum is not None
         probs_avg = probs_sum / n
         d_spec = self.specular(x, feat_sum / n)
-        return probs_avg, d_spec
+        with torch.amp.autocast("cuda", enabled=False):
+            cls_n = F.normalize(last_h[:, 0, :].float(), dim=-1)
+            reg_n = F.normalize(last_h[:, 1:num_prefix, :].float().mean(dim=1), dim=-1)
+            b_amb = self.ambient_head(torch.cat([cls_n, reg_n], dim=-1)).squeeze(-1)
+        return probs_avg, d_spec, b_amb
+
+
+NadeshikoHdrV3Model = NadeshikoHdrV4Model
 
 
 # ---------------------------------------------------------------------------
-# Composer v2.3.2 (single-LR-inference + HR strip-safe composition)
+# Composer v2.4.0 (single-LR-inference + HR strip-safe composition)
 # ---------------------------------------------------------------------------
 
 
@@ -726,7 +746,13 @@ def _target_lr_hw(height: int, width: int) -> tuple[int, int]:
     return lr_h, lr_w
 
 
-def _prepare_v232_lr(x_lr: torch.Tensor, probs_hr: torch.Tensor, d_spec_lr: torch.Tensor) -> HdrLrContext:
+def _prepare_v240_lr(
+    x_lr: torch.Tensor,
+    probs_hr: torch.Tensor,
+    d_spec_lr: torch.Tensor,
+    b_amb: float | None = None,
+    b_cal: float | None = None,
+) -> HdrLrContext:
     srgb_lin = _srgb_to_linear(x_lr)
     y_lin = 0.2126 * srgb_lin[:, 0:1] + 0.7152 * srgb_lin[:, 1:2] + 0.0722 * srgb_lin[:, 2:3]
     peak_lin = srgb_lin.max(dim=1, keepdim=True).values
@@ -750,7 +776,14 @@ def _prepare_v232_lr(x_lr: torch.Tensor, probs_hr: torch.Tensor, d_spec_lr: torc
     spec_loc_g = 0.15 + 0.85 * _smoothstep(0.04, 0.16, delta_l)
     sp_clean_lr = _gaussian_blur_2d(sp_dz * spec_bright_g * spec_loc_g, sigma=0.85)
 
-    b_scene = 0.65 * _sm(0.04, 0.48, p50_lin) + 0.35 * (1.0 - _sm(0.12, 0.55, a_k))
+    b_pixel = 0.65 * _sm(0.04, 0.48, p50_lin) + 0.35 * (1.0 - _sm(0.12, 0.55, a_k))
+    if b_cal is None:
+        b_scene = b_pixel
+    else:
+        b_cal_f = float(b_cal)
+        if not math.isfinite(b_cal_f):
+            raise ValueError(f"Non-finite calibrated ambient value: {b_cal!r}")
+        b_scene = round(max(0.0, min(1.0, b_cal_f)) * 128.0) / 128.0
     c_score = _sm(0.65, 2.35, c_stops) * (0.45 + 0.55 * _sm(0.25, 0.52, dr_l))
     pw_q995 = float(torch.quantile(p_w.flatten(), 0.995).item())
     sp_q995 = float(torch.quantile(sp_clean_lr.flatten(), 0.995).item())
@@ -811,7 +844,9 @@ def _prepare_v232_lr(x_lr: torch.Tensor, probs_hr: torch.Tensor, d_spec_lr: torc
         "a_K": round(a_k, 3),
         "a_W": round(a_w, 4),
         "c_stops": round(c_stops, 3),
-        "b_scene": round(b_scene, 3),
+        "b_pixel": round(b_pixel, 4),
+        "b_amb": None if b_amb is None else round(float(b_amb), 4),
+        "b_scene": round(b_scene, 4),
         "f_flat": round(f_flat, 3),
         "d_drama": round(d_drama, 3),
         "d_stop": round(d_stop, 3),
@@ -1024,14 +1059,14 @@ def load_model(
     path: Path,
     device: str = "cpu",
     expected_sha256: str | None = MODEL_SHA256,
-) -> NadeshikoHdrV3Model:
+) -> NadeshikoHdrV4Model:
     from safetensors.torch import load_file
 
     model_path = Path(path)
     if expected_sha256 is not None:
         verify_model_digest(model_path, expected_sha256)
     state_dict = load_file(str(model_path), device="cpu")
-    model = NadeshikoHdrV3Model()
+    model = NadeshikoHdrV4Model()
     model.load_state_dict(state_dict, strict=True)
     return model.eval().float().to(device)
 
@@ -1043,16 +1078,18 @@ def _u16_to_tensor(srgb_u16: np.ndarray, device: str | torch.device) -> torch.Te
 
 
 @torch.inference_mode()
-def predict_lr_context(model: NadeshikoHdrV3Model, srgb_u16: np.ndarray, device: str = "cpu") -> HdrLrContext:
-    """Run DINOv2-B/14 + 3-head ensemble ONCE at LR; reuse returned context for 1x / 2x / 4x."""
+def predict_lr_context(model: NadeshikoHdrV4Model, srgb_u16: np.ndarray, device: str = "cpu") -> HdrLrContext:
+    """Run DINOv2-B/14 + 3-head ensemble + ambient head ONCE at LR; reuse returned context for 1x / 2x / 4x."""
     dev = torch.device(device)
     x_in = _u16_to_tensor(srgb_u16, dev)
     lr_h, lr_w = _target_lr_hw(x_in.shape[2], x_in.shape[3])
     x_lr = F.interpolate(x_in, size=(lr_h, lr_w), mode="bilinear", align_corners=False)
     use_amp = dev.type == "cuda"
     with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
-        probs_lr, d_spec_lr = model(x_lr, temp_k=TEMP_K)
-    return _prepare_v232_lr(x_lr.float(), probs_lr.float(), d_spec_lr.float())
+        probs_lr, d_spec_lr, b_amb_t = model(x_lr, temp_k=TEMP_K)
+    b_amb_val = float(b_amb_t[0].item())
+    b_cal_val = model.calibrate_ambient(b_amb_val)
+    return _prepare_v240_lr(x_lr.float(), probs_lr.float(), d_spec_lr.float(), b_amb=b_amb_val, b_cal=b_cal_val)
 
 
 @torch.inference_mode()
@@ -1071,7 +1108,7 @@ def compose_pq_u16(
 
 @torch.inference_mode()
 def infer_pq_u16_with_meta(
-    model: NadeshikoHdrV3Model,
+    model: NadeshikoHdrV4Model,
     srgb_u16: np.ndarray,
     device: str = "cpu",
 ) -> tuple[np.ndarray, dict[str, float | None]]:
@@ -1083,7 +1120,7 @@ def infer_pq_u16_with_meta(
 
 
 @torch.inference_mode()
-def infer_pq_u16(model: NadeshikoHdrV3Model, srgb_u16: np.ndarray, device: str = "cpu") -> np.ndarray:
+def infer_pq_u16(model: NadeshikoHdrV4Model, srgb_u16: np.ndarray, device: str = "cpu") -> np.ndarray:
     """Backward-compatible single-image inference returning Display P3 PQ uint16 [H, W, 3]."""
     pq_u16, _ = infer_pq_u16_with_meta(model, srgb_u16, device=device)
     return pq_u16
@@ -1096,8 +1133,8 @@ def _run_cli() -> None:
     except ImportError:
         import png16  # type: ignore[no-redef]
 
-    parser = argparse.ArgumentParser(description="Run nadeshiko-hdr v3 on one image (1x/2x/4x) in an isolated process.")
-    parser.add_argument("--model", required=True, help="Path to nadeshiko-hdr-v3.safetensors")
+    parser = argparse.ArgumentParser(description="Run nadeshiko-hdr v4 on one image (1x/2x/4x) in an isolated process.")
+    parser.add_argument("--model", required=True, help="Path to nadeshiko-hdr-v4.safetensors")
     parser.add_argument("--expected-sha256", default=MODEL_SHA256)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--scale-inputs-json", required=True, help="JSON file mapping scale -> {input, output}")
